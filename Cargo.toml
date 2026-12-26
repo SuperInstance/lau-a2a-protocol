@@ -1,8 +1,9 @@
 [package]
 name = "lau-a2a-protocol"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-description = "Agent-to-Agent protocol layer for PLATO"
+description = "Agent-to-agent message types, HMAC signing and an in-memory directory for PLATO (no transport)"
+exclude = ["AGENT.md", "CLAUDE.md", "memory/"]
 license = "MIT"
 repository = "https://github.com/SuperInstance/lau-a2a-protocol"
 
