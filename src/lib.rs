@@ -448,7 +448,8 @@ mod tests {
     #[test]
     fn agent_card_with_metadata() {
         let mut card = sample_card("a1", "Alpha");
-        card.metadata.insert("owner".to_string(), "team-a".to_string());
+        card.metadata
+            .insert("owner".to_string(), "team-a".to_string());
         let json = card.to_json();
         let parsed = AgentCard::from_json(&json).unwrap();
         assert_eq!(parsed.metadata["owner"], "team-a");
