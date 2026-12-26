@@ -1,24 +1,24 @@
 # lau-a2a-protocol
 
-> Agent-to-Agent communication layer — how PLATO agents discover, authenticate, route, and talk to each other.
+> Message types, HMAC signing and an in-memory directory for agent-to-agent messages. It has no transport: nothing is sent over a network.
 
 ## What This Does
 
-This crate defines the wire protocol for inter-agent communication in the PLATO ecosystem. It provides:
+This crate defines the message format for inter-agent communication in the PLATO ecosystem. It provides:
 
 - **Agent discovery** via `AgentCard` — business cards agents advertise to the network
-- **Message routing** via `A2ARouter` — direct delivery, topic broadcast, and fuzzy search
+- **Message routing** via `A2ARouter` — direct delivery, topic broadcast, and substring search
 - **Session management** via `A2ASession` — multi-turn conversations with lifecycle tracking
-- **Message authentication** via HMAC-SHA256 — sign and verify messages to prevent tampering
+- **Message authentication** via HMAC-SHA256 — sign and verify messages to detect tampering
 - **Flexible payloads** — text, JSON, binary (hex-encoded), and multipart
 
 If you have two agents that need to find each other, exchange messages, and verify authenticity — this is the layer.
 
 ## The Key Idea
 
-Think of it as a **post office for agents**. Every agent registers a "business card" (`AgentCard`) that advertises what it can do. The `A2ARouter` acts as the sorting facility — it can deliver messages directly (by agent ID), broadcast to topic subscribers, or fuzzy-search the directory. Messages can be signed with HMAC-SHA256 so the recipient knows they haven't been tampered with. Sessions track multi-turn conversations between agents.
+Think of it as a **post office for agents**. Every agent registers a "business card" (`AgentCard`) that advertises what it can do. The `A2ARouter` acts as the sorting facility — it can deliver messages directly (by agent ID), broadcast to topic subscribers, or search the directory by substring. Messages can be signed with HMAC-SHA256 so the recipient knows they haven't been tampered with. Sessions track multi-turn conversations between agents.
 
-```
+```text
 ┌──────────┐    AgentCard     ┌──────────┐
 │ Agent A  │ ────Register────→ │  Router   │
 │ (scout)  │                   │ (routes)  │
@@ -81,7 +81,7 @@ let mut msg = A2AMessage {
     ttl: Some(60),
     signature: None,
 };
-msg.sign(b"secret-key");
+msg.sign(b"secret-key").unwrap();
 assert!(msg.verify(b"secret-key"));
 
 // 5. Route it
@@ -131,8 +131,9 @@ let targets = router.route(&msg);
 - `as_json<T: DeserializeOwned>(&self) -> Option<T>` — Parse JSON payload into a typed value.
 
 #### `A2AMessage`
-- `sign(&mut self, key: &[u8])` — Sign with HMAC-SHA256.
+- `sign(&mut self, key: &[u8]) -> Result<(), A2AError>` — Sign with HMAC-SHA256. Refuses an empty key.
 - `verify(&self, key: &[u8]) -> bool` — Verify HMAC signature (constant-time comparison).
+- `is_expired(&self, now) -> bool` — Whether the `ttl` has run out. The router does not check it.
 
 #### `A2ASession`
 - `new(session_id, participants) -> Self` — Create an active session.
@@ -149,7 +150,7 @@ let targets = router.route(&msg);
 - `route(&self, message) -> Vec<String>` — Resolve targets: direct ID → topic subscribers → empty.
 - `find_by_capability(&self, capability) -> Vec<&AgentCard>` — Find agents declaring a capability.
 - `find_by_protocol(&self, protocol) -> Vec<&AgentCard>` — Find agents supporting a protocol.
-- `discover(&self, query) -> Vec<&AgentCard>` — Fuzzy search name, description, and capabilities.
+- `discover(&self, query) -> Vec<&AgentCard>` — Case-insensitive substring search of name, description, and capabilities.
 
 ## How It Works
 
@@ -163,16 +164,11 @@ The `route` method resolves destinations in priority order:
 3. **No match**: returns an empty vec
 
 ### Message Signing
-Messages use HMAC-SHA256 over a canonical string: `id|from|to|message_type_json|payload_json|timestamp`. The signature is hex-encoded and stored in the `signature` field. Verification uses constant-time byte comparison to prevent timing attacks:
-
-```rust
-// Constant-time comparison (XOR accumulator)
-let mut acc: u8 = 0;
-for (a, b) in sig_bytes.iter().zip(expected_bytes.iter()) {
-    acc |= a ^ b;
-}
-acc == 0  // true only if all bytes match
-```
+Messages use HMAC-SHA256 over every field except `signature`, encoded as JSON with
+object keys sorted, so a signature still verifies after the message is saved and
+loaded. The signature is hex-encoded in the `signature` field and compared in
+constant time. Signing does not stop a message being sent twice, and `verify`
+does not look at `ttl`: keep track of ids and call `is_expired` yourself.
 
 ### Sessions
 Track multi-turn conversations with lifecycle states:
@@ -194,26 +190,24 @@ The routing model is a bipartite graph between agents and topics:
 - **Topic edges**: `agent ↔ topic` (via subscriptions)
 - **Route resolution**: given `(from, to)`, find all reachable agent nodes
 
-### HMAC-SHA256 Security
-HMAC-SHA256 provides information-theoretic security for message authentication:
-- Without the key, the probability of forging a valid signature is ≤ 2^(-256)
-- The 256-bit tag length makes brute-force infeasible
-- Constant-time verification prevents timing side-channels
+### HMAC-SHA256
+Forging a signature without the key is believed to be computationally
+infeasible, provided the key is long, random and secret.
 
 ## Testing
 
-**54 tests** covering:
+Tests cover:
 - Agent card JSON round-trips (including metadata and auth)
 - All `AuthScheme` variant serialization
 - Payload text/JSON/binary/multipart round-trips and edge cases
 - Message signing, verification, wrong-key rejection, tampering detection
 - Session lifecycle (new, add, idle→active reactivation, close stays closed)
-- Router: register, unregister, direct routing, topic routing, capability/protocol search, fuzzy discovery, case-insensitive matching
+- Router: register, unregister, direct routing, topic routing, capability/protocol search, substring discovery, case-insensitive matching
 - Multi-agent topic broadcast
 - Edge cases: empty router operations, re-registration overwrites, multi-agent sessions
 
 ```bash
-cargo test    # Run all 54 tests
+cargo test
 ```
 
 ## License

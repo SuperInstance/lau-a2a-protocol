@@ -1,5 +1,8 @@
 //! # lau-a2a-protocol
 //!
+//! Message types, signing and an in-memory directory. Nothing here sends
+//! anything over a network.
+//!
 //! Agent-to-Agent (A2A) protocol layer — how PLATO agents communicate
 //! with each other and with non-PLATO agents.
 
@@ -10,6 +13,10 @@ use std::collections::HashMap;
 use std::fmt;
 
 type HmacSha256 = Hmac<Sha256>;
+
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;
 
 // ---------------------------------------------------------------------------
 // Errors
@@ -185,49 +192,107 @@ pub struct A2AMessage {
     pub signature: Option<String>,
 }
 
+/// Deepest `MultiPart` nesting that is signed or verified. JSON readers stop at
+/// about 128 levels, and each `MultiPart` uses two of them.
+pub const MAX_PAYLOAD_DEPTH: usize = 32;
+
+fn too_deep(payload: &A2APayload) -> bool {
+    let mut stack = vec![(payload, 0)];
+    while let Some((p, depth)) = stack.pop() {
+        if let A2APayload::MultiPart(parts) = p {
+            if depth == MAX_PAYLOAD_DEPTH {
+                return true;
+            }
+            stack.extend(parts.iter().map(|p| (p, depth + 1)));
+        }
+    }
+    false
+}
+
+/// JSON with object keys in sorted order, so that the same content always
+/// gives the same text whatever order a `HashMap` iterates in.
+fn canonical(value: &serde_json::Value, out: &mut String) {
+    use serde_json::Value;
+    match value {
+        Value::Object(map) => {
+            let mut keys: Vec<_> = map.keys().collect();
+            keys.sort();
+            out.push('{');
+            for key in keys {
+                out.push_str(&Value::from(key.as_str()).to_string());
+                out.push(':');
+                canonical(&map[key.as_str()], out);
+                out.push(',');
+            }
+            out.push('}');
+        }
+        Value::Array(items) => {
+            out.push('[');
+            for item in items {
+                canonical(item, out);
+                out.push(',');
+            }
+            out.push(']');
+        }
+        other => out.push_str(&other.to_string()),
+    }
+}
+
 impl A2AMessage {
-    /// Return a canonical string of the fields that participate in signing.
-    fn signing_payload(&self) -> String {
-        // We exclude `signature` itself from the signed data.
-        format!(
-            "{}|{}|{}|{}|{}|{}",
-            self.id,
-            self.from,
-            self.to,
-            serde_json::to_string(&self.message_type).unwrap_or_default(),
-            serde_json::to_string(&self.payload).unwrap_or_default(),
+    /// The MAC over every field except `signature`, or `None` if the key is
+    /// empty or the message cannot be encoded.
+    fn mac(&self, key: &[u8]) -> Option<HmacSha256> {
+        if key.is_empty() || too_deep(&self.payload) {
+            return None;
+        }
+        let value = serde_json::to_value((
+            "lau-a2a-v2",
+            &self.id,
+            &self.from,
+            &self.to,
+            &self.message_type,
+            &self.payload,
+            &self.metadata,
             self.timestamp,
-        )
+            self.ttl,
+        ))
+        .ok()?;
+        let mut text = String::new();
+        canonical(&value, &mut text);
+        let mut mac = HmacSha256::new_from_slice(key).ok()?;
+        mac.update(text.as_bytes());
+        Some(mac)
     }
 
-    /// Sign this message in-place with an HMAC-SHA256 key.
-    pub fn sign(&mut self, key: &[u8]) {
-        let data = self.signing_payload();
-        let mut mac = HmacSha256::new_from_slice(key).expect("HMAC key error");
-        mac.update(data.as_bytes());
+    /// Sign the message with HMAC-SHA256.
+    ///
+    /// Fails, leaving the message unsigned, if the key is empty or the payload
+    /// is nested deeper than [`MAX_PAYLOAD_DEPTH`].
+    pub fn sign(&mut self, key: &[u8]) -> Result<(), A2AError> {
+        self.signature = None;
+        let mac = self
+            .mac(key)
+            .ok_or_else(|| A2AError::AuthFailed("empty key or payload nested too deeply".into()))?;
         self.signature = Some(hex::encode(mac.finalize().into_bytes()));
+        Ok(())
     }
 
-    /// Verify the HMAC signature on this message.
+    /// Check the signature. This does not check expiry or replays: see
+    /// [`A2AMessage::is_expired`].
     pub fn verify(&self, key: &[u8]) -> bool {
-        let sig = match &self.signature {
-            Some(s) => s.clone(),
-            None => return false,
-        };
-        let data = self.signing_payload();
-        let mut mac = HmacSha256::new_from_slice(key).expect("HMAC key error");
-        mac.update(data.as_bytes());
-        let expected = hex::encode(mac.finalize().into_bytes());
-        let sig_bytes = hex::decode(&sig).unwrap_or_default();
-        let expected_bytes = hex::decode(&expected).unwrap_or_default();
-        if sig_bytes.len() != expected_bytes.len() {
-            return false;
+        let signature = self.signature.as_ref().and_then(|s| hex::decode(s).ok());
+        match (signature, self.mac(key)) {
+            (Some(signature), Some(mac)) => mac.verify_slice(&signature).is_ok(),
+            _ => false,
         }
-        let mut acc: u8 = 0;
-        for (a, b) in sig_bytes.iter().zip(expected_bytes.iter()) {
-            acc |= a ^ b;
-        }
-        acc == 0
+    }
+
+    /// Whether `now`, in the same unit as `timestamp` and `ttl`, is at or past
+    /// the end of the message's lifetime. A message without a `ttl` does not
+    /// expire. The router does not check this; the receiver should.
+    pub fn is_expired(&self, now: u64) -> bool {
+        self.ttl
+            .is_some_and(|ttl| now >= self.timestamp.saturating_add(ttl))
     }
 }
 
@@ -324,10 +389,10 @@ impl A2ARouter {
     /// Subscribe an agent to a set of topics.
     pub fn subscribe(&mut self, agent_id: &str, topics: &[String]) {
         for topic in topics {
-            self.routes
-                .entry(topic.clone())
-                .or_default()
-                .push(agent_id.to_string());
+            let subscribers = self.routes.entry(topic.clone()).or_default();
+            if !subscribers.iter().any(|s| s == agent_id) {
+                subscribers.push(agent_id.to_string());
+            }
         }
     }
 
@@ -357,24 +422,31 @@ impl A2ARouter {
 
     /// Find agents that declare a specific capability.
     pub fn find_by_capability(&self, capability: &str) -> Vec<&AgentCard> {
-        self.agents
+        let mut found: Vec<&AgentCard> = self
+            .agents
             .values()
             .filter(|c| c.capabilities.iter().any(|cap| cap == capability))
-            .collect()
+            .collect();
+        found.sort_by(|a, b| a.id.cmp(&b.id));
+        found
     }
 
     /// Find agents that support a specific protocol.
     pub fn find_by_protocol(&self, protocol: &str) -> Vec<&AgentCard> {
-        self.agents
+        let mut found: Vec<&AgentCard> = self
+            .agents
             .values()
             .filter(|c| c.protocols.iter().any(|p| p == protocol))
-            .collect()
+            .collect();
+        found.sort_by(|a, b| a.id.cmp(&b.id));
+        found
     }
 
     /// Fuzzy discovery: search name, description, and capabilities for a query.
     pub fn discover(&self, query: &str) -> Vec<&AgentCard> {
         let q = query.to_lowercase();
-        self.agents
+        let mut found: Vec<&AgentCard> = self
+            .agents
             .values()
             .filter(|c| {
                 c.name.to_lowercase().contains(&q)
@@ -383,7 +455,9 @@ impl A2ARouter {
                         .iter()
                         .any(|cap| cap.to_lowercase().contains(&q))
             })
-            .collect()
+            .collect();
+        found.sort_by(|a, b| a.id.cmp(&b.id));
+        found
     }
 }
 
@@ -557,7 +631,7 @@ mod tests {
         let key = b"super-secret-key";
         let mut msg = sample_message("a1", "a2");
         assert!(!msg.verify(key));
-        msg.sign(key);
+        msg.sign(key).unwrap();
         assert!(msg.verify(key));
     }
 
@@ -566,7 +640,7 @@ mod tests {
         let key = b"correct-key";
         let wrong_key = b"wrong-key";
         let mut msg = sample_message("a1", "a2");
-        msg.sign(key);
+        msg.sign(key).unwrap();
         assert!(!msg.verify(wrong_key));
     }
 
@@ -580,9 +654,9 @@ mod tests {
     fn sign_twice_overwrites() {
         let key = b"key";
         let mut msg = sample_message("a1", "a2");
-        msg.sign(key);
+        msg.sign(key).unwrap();
         let sig1 = msg.signature.clone();
-        msg.sign(key);
+        msg.sign(key).unwrap();
         // Same content → same signature
         assert_eq!(sig1, msg.signature);
     }
@@ -591,7 +665,7 @@ mod tests {
     fn tampered_message_fails_verify() {
         let key = b"key";
         let mut msg = sample_message("a1", "a2");
-        msg.sign(key);
+        msg.sign(key).unwrap();
         msg.payload = A2APayload::Text("tampered".to_string());
         assert!(!msg.verify(key));
     }
@@ -1059,7 +1133,7 @@ mod tests {
             ttl: Some(120),
             signature: None,
         };
-        msg.sign(key);
+        msg.sign(key).unwrap();
         assert!(msg.verify(key));
 
         // Serialize, deserialize, still verifies
